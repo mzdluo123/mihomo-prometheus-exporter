@@ -39,6 +39,9 @@ func main() {
 	scrapeInterval := flag.Duration("scrape.interval", 1*time.Second, "Interval at which to scrape Mihomo API.")
 	latencyInterval := flag.Duration("latency.interval", 60*time.Second, "Interval at which to test proxy latency.")
 	metricPrefix := flag.String("metric.prefix", "mihomo", "Prefix for all exported metrics.")
+	enableTotalTraffic := flag.Bool("metrics.enable-total-traffic", true, "Enable accurate total traffic metrics from Mihomo API.")
+	enableNodeAggregation := flag.Bool("metrics.enable-node-aggregation", true, "Enable connection metrics aggregated by outbound node.")
+	enableDestinationAggregation := flag.Bool("metrics.enable-destination-aggregation", true, "Enable connection metrics aggregated by destination.")
 	flag.Parse()
 
 	// 从环境变量加载配置，环境变量会覆盖命令行参数
@@ -55,7 +58,7 @@ func main() {
 	}
 
 	// 创建并注册 Collector
-	collector := NewMihomoCollector(client, *metricPrefix)
+	collector := NewMihomoCollector(client, *metricPrefix, *enableTotalTraffic, *enableNodeAggregation, *enableDestinationAggregation)
 	prometheus.MustRegister(collector)
 
 	// 创建一个带取消功能的 context 用于优雅关闭

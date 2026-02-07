@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,7 +17,13 @@ type MihomoCollector struct {
 	prefix string
 	mutex  sync.RWMutex
 
+	// 配置选项
+	enableTotalTraffic           bool
+	enableNodeAggregation        bool
+	enableDestinationAggregation bool
+
 	// 指标定义
+	// === 原有指标（保持不变）===
 	up                 *prometheus.Desc
 	down               *prometheus.Desc
 	activeConnections  *prometheus.Desc
@@ -25,20 +32,34 @@ type MihomoCollector struct {
 	proxyLatency       *prometheus.Desc
 	proxyAvailable     *prometheus.Desc
 
+	// === 新增：精准用量指标 ===
+	trafficUploadTotal   *prometheus.Desc
+	trafficDownloadTotal *prometheus.Desc
+
+	// === 新增：低基数聚合指标 ===
+	connectionUploadByNode          *prometheus.Desc
+	connectionDownloadByNode        *prometheus.Desc
+	connectionUploadByDestination   *prometheus.Desc
+	connectionDownloadByDestination *prometheus.Desc
+
 	// 缓存从 API 获取的数据
 	cachedTraffic        *Traffic
 	cachedConnections    *ConnectionsResponse
 	cachedProxyLatencies map[string]int
+	cachedProxies        *ProxiesResponse
 }
 
 // NewMihomoCollector 创建并初始化一个 Collector
-func NewMihomoCollector(client *MihomoClient, prefix string) *MihomoCollector {
+func NewMihomoCollector(client *MihomoClient, prefix string, enableTotalTraffic, enableNodeAgg, enableDestAgg bool) *MihomoCollector {
 	fqName := func(name string) string {
 		return prometheus.BuildFQName(prefix, "", name)
 	}
 	return &MihomoCollector{
-		client: client,
-		prefix: prefix,
+		client:                       client,
+		prefix:                       prefix,
+		enableTotalTraffic:           enableTotalTraffic,
+		enableNodeAggregation:        enableNodeAgg,
+		enableDestinationAggregation: enableDestAgg,
 		up: prometheus.NewDesc(
 			fqName("traffic_upload_speed_bytes"),
 			"Current upload speed in bytes per second.",
@@ -74,8 +95,108 @@ func NewMihomoCollector(client *MihomoClient, prefix string) *MihomoCollector {
 			"Availability of a specific proxy (1 for available, 0 for unavailable).",
 			[]string{"proxy_name"}, nil,
 		),
+		trafficUploadTotal: prometheus.NewDesc(
+			fqName("traffic_upload_total_bytes"),
+			"Total uploaded bytes from Mihomo API (accurate).",
+			nil, nil,
+		),
+		trafficDownloadTotal: prometheus.NewDesc(
+			fqName("traffic_download_total_bytes"),
+			"Total downloaded bytes from Mihomo API (accurate).",
+			nil, nil,
+		),
+		connectionUploadByNode: prometheus.NewDesc(
+			fqName("connection_upload_bytes_by_node"),
+			"Total uploaded bytes aggregated by outbound node (low cardinality).",
+			[]string{"outbound_node"}, nil,
+		),
+		connectionDownloadByNode: prometheus.NewDesc(
+			fqName("connection_download_bytes_by_node"),
+			"Total downloaded bytes aggregated by outbound node (low cardinality).",
+			[]string{"outbound_node"}, nil,
+		),
+		connectionUploadByDestination: prometheus.NewDesc(
+			fqName("connection_upload_bytes_by_destination"),
+			"Total uploaded bytes aggregated by destination (low cardinality).",
+			[]string{"destination", "outbound_node"}, nil,
+		),
+		connectionDownloadByDestination: prometheus.NewDesc(
+			fqName("connection_download_bytes_by_destination"),
+			"Total downloaded bytes aggregated by destination (low cardinality).",
+			[]string{"destination", "outbound_node"}, nil,
+		),
 		cachedProxyLatencies: make(map[string]int),
 	}
+}
+
+// getActualOutboundNode 获取实际的出站节点名称
+// 遍历 Chains 数组，从后往前查找第一个真正的代理节点
+func (c *MihomoCollector) getActualOutboundNode(chains []string) string {
+	if c.cachedProxies == nil {
+		return getFallbackOutboundNode(chains)
+	}
+
+	// 从后往前遍历 Chains，找到第一个真正的代理节点
+	for i := len(chains) - 1; i >= 0; i-- {
+		chain := chains[i]
+
+		// 检查是否在 Proxies 中存在
+		proxy, exists := c.cachedProxies.Proxies[chain]
+		if !exists {
+			continue
+		}
+
+		// 检查是否为真实代理类型（跳过规则组、选择器、DIRECT、REJECT）
+		proxyType := proxy.Type
+		isProxy := proxyType != "Selector" &&
+			proxyType != "URLTest" &&
+			proxyType != "Fallback" &&
+			proxyType != "LoadBalance" &&
+			proxyType != "Relay" &&
+			proxyType != "Direct" &&
+			proxyType != "Reject"
+
+		if isProxy {
+			return chain
+		}
+
+		// 如果是选择器，返回当前选择的节点
+		if proxyType == "Selector" && proxy.Now != "" {
+
+			// 如果 Now 指向另一个选择器（嵌套），则递归查找真实节点
+			// 否则直接使用 Now 值
+			nowProxy, nowExists := c.cachedProxies.Proxies[proxy.Now]
+			if nowExists && nowProxy.Type == "Selector" {
+				// Now 指向另一个选择器，继续递归查找
+				// 从 All 数组中取第一个真实代理节点
+				if len(nowProxy.All) > 0 {
+					firstRealNode := nowProxy.All[0]
+					return firstRealNode
+				}
+				return proxy.Now
+			}
+
+			return proxy.Now
+		}
+
+		// 如果没有找到真实代理节点，返回默认值
+		return getFallbackOutboundNode(chains)
+	}
+
+	return getFallbackOutboundNode(chains)
+}
+
+// getFallbackOutboundNode 获取备用出站节点名称
+// 如果无法识别真实代理节点，返回最后一个元素或 DIRECT
+func getFallbackOutboundNode(chains []string) string {
+	if len(chains) == 0 {
+		return "DIRECT"
+	}
+	lastChain := chains[len(chains)-1]
+	if lastChain == "" {
+		return "DIRECT"
+	}
+	return lastChain
 }
 
 // Describe 将所有指标描述符发送到 channel
@@ -87,6 +208,21 @@ func (c *MihomoCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.connectionDownload
 	ch <- c.proxyLatency
 	ch <- c.proxyAvailable
+
+	if c.enableTotalTraffic {
+		ch <- c.trafficUploadTotal
+		ch <- c.trafficDownloadTotal
+	}
+
+	if c.enableNodeAggregation {
+		ch <- c.connectionUploadByNode
+		ch <- c.connectionDownloadByNode
+	}
+
+	if c.enableDestinationAggregation {
+		ch <- c.connectionUploadByDestination
+		ch <- c.connectionDownloadByDestination
+	}
 }
 
 // Collect 从缓存中读取数据并生成指标，发送到 channel
@@ -102,7 +238,11 @@ func (c *MihomoCollector) Collect(ch chan<- prometheus.Metric) {
 	if c.cachedConnections != nil {
 		ch <- prometheus.MustNewConstMetric(c.activeConnections, prometheus.GaugeValue, float64(len(c.cachedConnections.Connections)))
 
-		// 定义用于聚合的 map 的 key 和 value 结构
+		if c.enableTotalTraffic {
+			ch <- prometheus.MustNewConstMetric(c.trafficUploadTotal, prometheus.CounterValue, float64(c.cachedConnections.UploadTotal))
+			ch <- prometheus.MustNewConstMetric(c.trafficDownloadTotal, prometheus.CounterValue, float64(c.cachedConnections.DownloadTotal))
+		}
+
 		type connKey struct {
 			sourceHost   string
 			destination  string
@@ -112,13 +252,15 @@ func (c *MihomoCollector) Collect(ch chan<- prometheus.Metric) {
 			upload   int64
 			download int64
 		}
-		// 创建聚合 map
+
 		aggregatedConnections := make(map[connKey]connTraffic)
+		aggregatedByNode := make(map[string]connTraffic)
+		aggregatedByDestination := make(map[string]connTraffic)
 
 		for _, conn := range c.cachedConnections.Connections {
-			outboundNode := "DIRECT" // 默认为直连
+			outboundNode := "DIRECT"
 			if len(conn.Chains) > 0 {
-				outboundNode = conn.Chains[len(conn.Chains)-1]
+				outboundNode = c.getActualOutboundNode(conn.Chains)
 			}
 
 			destination := conn.Metadata.Host
@@ -128,26 +270,63 @@ func (c *MihomoCollector) Collect(ch chan<- prometheus.Metric) {
 
 			sourceHost := conn.Metadata.SourceIP
 
-			// --- 2. 校验标签值，防止因空标签导致 panic ---
-			if sourceHost == "" || destination == "" || outboundNode == "" {
-				log.Printf("[WARN] Skipping connection with empty labels. ID: %s, Source: '%s', Destination: '%s', Node: '%s'",
-					conn.ID, sourceHost, destination, outboundNode)
-				continue // 跳过此连接
+			// 为空标签分配默认值
+			if sourceHost == "" {
+				sourceHost = "mihomo"
+			}
+			if destination == "" {
+				destination = "unknown"
 			}
 
-			// --- 3. 聚合数据 ---
+			// 只有 outboundNode 为空时才跳过
+			if outboundNode == "" {
+				log.Printf("[WARN] Skipping connection with empty outboundNode. ID: %s, Source: '%s', Destination: '%s'",
+					conn.ID, sourceHost, destination)
+				continue
+			}
+
 			key := connKey{sourceHost: sourceHost, destination: destination, outboundNode: outboundNode}
 			traffic := aggregatedConnections[key]
 			traffic.upload += conn.Upload
 			traffic.download += conn.Download
 			aggregatedConnections[key] = traffic
-			// log.Printf("[DEBUG] Aggregated connection: key={src:%s, dst:%s, node:%s}, upload=%d, download=%d", key.sourceHost, key.destination, key.outboundNode, traffic.upload, traffic.download)
+
+			if c.enableNodeAggregation {
+				nodeTraffic := aggregatedByNode[outboundNode]
+				nodeTraffic.upload += conn.Upload
+				nodeTraffic.download += conn.Download
+				aggregatedByNode[outboundNode] = nodeTraffic
+			}
+
+			if c.enableDestinationAggregation {
+				destKey := destination + "|" + outboundNode
+				destTraffic := aggregatedByDestination[destKey]
+				destTraffic.upload += conn.Upload
+				destTraffic.download += conn.Download
+				aggregatedByDestination[destKey] = destTraffic
+			}
 		}
 
-		// 从聚合后的 map 生成指标
 		for key, traffic := range aggregatedConnections {
 			ch <- prometheus.MustNewConstMetric(c.connectionUpload, prometheus.GaugeValue, float64(traffic.upload), key.sourceHost, key.destination, key.outboundNode)
 			ch <- prometheus.MustNewConstMetric(c.connectionDownload, prometheus.GaugeValue, float64(traffic.download), key.sourceHost, key.destination, key.outboundNode)
+		}
+
+		if c.enableNodeAggregation {
+			for node, traffic := range aggregatedByNode {
+				ch <- prometheus.MustNewConstMetric(c.connectionUploadByNode, prometheus.GaugeValue, float64(traffic.upload), node)
+				ch <- prometheus.MustNewConstMetric(c.connectionDownloadByNode, prometheus.GaugeValue, float64(traffic.download), node)
+			}
+		}
+
+		if c.enableDestinationAggregation {
+			for key, traffic := range aggregatedByDestination {
+				parts := strings.Split(key, "|")
+				if len(parts) == 2 {
+					ch <- prometheus.MustNewConstMetric(c.connectionUploadByDestination, prometheus.GaugeValue, float64(traffic.upload), parts[0], parts[1])
+					ch <- prometheus.MustNewConstMetric(c.connectionDownloadByDestination, prometheus.GaugeValue, float64(traffic.download), parts[0], parts[1])
+				}
+			}
 		}
 	}
 	if c.cachedProxyLatencies != nil {
@@ -169,11 +348,11 @@ func (c *MihomoCollector) updateFastMetrics(ctx context.Context) {
 	var wg sync.WaitGroup
 	var traffic *Traffic
 	var connections *ConnectionsResponse
-	//var proxies *ProxiesResponse
+	var proxies *ProxiesResponse
 	var err error
 
-	// 并发获取流量和连接信息
-	wg.Add(2)
+	// 并发获取流量、连接和代理信息
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		traffic, err = c.client.GetTraffic(ctx)
@@ -194,6 +373,17 @@ func (c *MihomoCollector) updateFastMetrics(ctx context.Context) {
 		}
 		c.mutex.Lock()
 		c.cachedConnections = connections
+		c.mutex.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		proxies, err = c.client.GetProxies(ctx)
+		if err != nil {
+			log.Printf("Error getting proxies: %v", err)
+			return
+		}
+		c.mutex.Lock()
+		c.cachedProxies = proxies
 		c.mutex.Unlock()
 	}()
 	wg.Wait()
