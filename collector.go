@@ -129,74 +129,45 @@ func NewMihomoCollector(client *MihomoClient, prefix string, enableTotalTraffic,
 	}
 }
 
-// getActualOutboundNode 获取实际的出站节点名称
-// 遍历 Chains 数组，从后往前查找第一个真正的代理节点
+// getActualOutboundNode 获取实际的出站节点名称。
+// Mihomo /connections 返回的 chains 按实际链路从出口节点到策略组排列；
+// 因此必须优先使用 chains 中最靠前的真实代理节点，而不能用 selector 的当前 Now 值反推。
 func (c *MihomoCollector) getActualOutboundNode(chains []string) string {
-	if c.cachedProxies == nil {
-		return getFallbackOutboundNode(chains)
+	if len(chains) == 0 {
+		return "DIRECT"
 	}
 
-	// 从后往前遍历 Chains，找到第一个真正的代理节点
-	for i := len(chains) - 1; i >= 0; i-- {
-		chain := chains[i]
-
-		// 检查是否在 Proxies 中存在
-		proxy, exists := c.cachedProxies.Proxies[chain]
-		if !exists {
-			continue
-		}
-
-		// 检查是否为真实代理类型（跳过规则组、选择器、DIRECT、REJECT）
-		proxyType := proxy.Type
-		isProxy := proxyType != "Selector" &&
-			proxyType != "URLTest" &&
-			proxyType != "Fallback" &&
-			proxyType != "LoadBalance" &&
-			proxyType != "Relay" &&
-			proxyType != "Direct" &&
-			proxyType != "Reject"
-
-		if isProxy {
-			return chain
-		}
-
-		// 如果是选择器，返回当前选择的节点
-		if proxyType == "Selector" && proxy.Now != "" {
-
-			// 如果 Now 指向另一个选择器（嵌套），则递归查找真实节点
-			// 否则直接使用 Now 值
-			nowProxy, nowExists := c.cachedProxies.Proxies[proxy.Now]
-			if nowExists && nowProxy.Type == "Selector" {
-				// Now 指向另一个选择器，继续递归查找
-				// 从 All 数组中取第一个真实代理节点
-				if len(nowProxy.All) > 0 {
-					firstRealNode := nowProxy.All[0]
-					return firstRealNode
-				}
-				return proxy.Now
+	if c.cachedProxies != nil {
+		for _, chain := range chains {
+			proxy, exists := c.cachedProxies.Proxies[chain]
+			if !exists {
+				continue
 			}
-
-			return proxy.Now
+			if isRealProxyType(proxy.Type) {
+				return chain
+			}
 		}
-
-		// 如果没有找到真实代理节点，返回默认值
-		return getFallbackOutboundNode(chains)
 	}
 
 	return getFallbackOutboundNode(chains)
 }
 
-// getFallbackOutboundNode 获取备用出站节点名称
-// 如果无法识别真实代理节点，返回最后一个元素或 DIRECT
+func isRealProxyType(proxyType string) bool {
+	switch proxyType {
+	case "Selector", "URLTest", "Fallback", "LoadBalance", "Relay", "Direct", "Reject", "Compatible", "Pass":
+		return false
+	default:
+		return proxyType != ""
+	}
+}
+
+// getFallbackOutboundNode 获取备用出站节点名称。
+// 如果无法识别真实代理节点，Mihomo chains 的第一项最接近实际出站节点。
 func getFallbackOutboundNode(chains []string) string {
-	if len(chains) == 0 {
+	if len(chains) == 0 || chains[0] == "" {
 		return "DIRECT"
 	}
-	lastChain := chains[len(chains)-1]
-	if lastChain == "" {
-		return "DIRECT"
-	}
-	return lastChain
+	return chains[0]
 }
 
 // Describe 将所有指标描述符发送到 channel
